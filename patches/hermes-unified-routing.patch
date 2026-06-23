@@ -1,0 +1,971 @@
+diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
+index 0afb0add2..e849e15f3 100644
+--- a/agent/auxiliary_client.py
++++ b/agent/auxiliary_client.py
+@@ -4970,6 +4970,90 @@ def _resolve_task_provider_model(
+     return "auto", resolved_model, None, None, resolved_api_mode
+ 
+ 
++def _apply_plugin_route_for_auxiliary(
++    task: Optional[str],
++    *,
++    provider: Optional[str],
++    model: Optional[str],
++    base_url: Optional[str],
++    resolved_provider: str,
++    resolved_model: Optional[str],
++    resolved_base_url: Optional[str],
++    resolved_api_key: Optional[str],
++    resolved_api_mode: Optional[str],
++    platform: str = "internal",
++    user_message: str = "",
++) -> Tuple[str, Optional[str], Optional[str], Optional[str], Optional[str], bool]:
++    """Apply plugin route selector for auxiliary calls.
++
++    Returns updated (provider, model, base_url, api_key, api_mode, skip_fallback).
++    Skips the selector when the caller passed explicit provider/model/base_url.
++    """
++    if provider is not None or model is not None or base_url is not None:
++        return (
++            resolved_provider,
++            resolved_model,
++            resolved_base_url,
++            resolved_api_key,
++            resolved_api_mode,
++            False,
++        )
++
++    try:
++        from hermes_cli.route_resolution import RouteContext, resolve_effective_route
++    except ImportError:
++        return (
++            resolved_provider,
++            resolved_model,
++            resolved_base_url,
++            resolved_api_key,
++            resolved_api_mode,
++            False,
++        )
++
++    call_kind = "plugin_llm" if not task else "auxiliary"
++    task_id = task or "plugin_llm"
++    resolved = resolve_effective_route(
++        RouteContext(
++            call_kind=call_kind,
++            task_id=task_id,
++            user_message=user_message,
++            primary={
++                "model": resolved_model or "",
++                "provider": resolved_provider,
++                "base_url": resolved_base_url,
++                "api_mode": resolved_api_mode,
++            },
++            platform=platform,
++            runtime={
++                "provider": resolved_provider,
++                "api_key": resolved_api_key,
++                "base_url": resolved_base_url,
++                "api_mode": resolved_api_mode,
++            },
++        )
++    )
++    if resolved is None:
++        return (
++            resolved_provider,
++            resolved_model,
++            resolved_base_url,
++            resolved_api_key,
++            resolved_api_mode,
++            False,
++        )
++
++    rt = resolved.runtime
++    return (
++        rt.get("provider") or resolved_provider,
++        resolved.model,
++        rt.get("base_url"),
++        rt.get("api_key"),
++        rt.get("api_mode"),
++        resolved.skip_fallback,
++    )
++
++
+ _DEFAULT_AUX_TIMEOUT = 30.0
+ 
+ 
+@@ -5306,6 +5390,24 @@ def call_llm(
+     """
+     resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = _resolve_task_provider_model(
+         task, provider, model, base_url, api_key)
++    (
++        resolved_provider,
++        resolved_model,
++        resolved_base_url,
++        resolved_api_key,
++        resolved_api_mode,
++        plugin_skip_fallback,
++    ) = _apply_plugin_route_for_auxiliary(
++        task,
++        provider=provider,
++        model=model,
++        base_url=base_url,
++        resolved_provider=resolved_provider,
++        resolved_model=resolved_model,
++        resolved_base_url=resolved_base_url,
++        resolved_api_key=resolved_api_key,
++        resolved_api_mode=resolved_api_mode,
++    )
+     effective_extra_body = _get_task_extra_body(task)
+     effective_extra_body.update(extra_body or {})
+ 
+@@ -5353,6 +5455,11 @@ def call_llm(
+                     f"was found. Set the {_explicit.upper()}_API_KEY environment "
+                     f"variable, or switch to a different provider with `hermes model`."
+                 )
++            if plugin_skip_fallback:
++                raise RuntimeError(
++                    f"No LLM provider configured for plugin-selected route "
++                    f"(task={task} provider={resolved_provider} model={resolved_model})."
++                )
+             # For auto/custom with no credentials, try the full auto chain
+             # rather than hardcoding OpenRouter (which may be depleted).
+             # Pass model=None so each provider uses its own default —
+@@ -5815,6 +5922,24 @@ async def async_call_llm(
+     """
+     resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = _resolve_task_provider_model(
+         task, provider, model, base_url, api_key)
++    (
++        resolved_provider,
++        resolved_model,
++        resolved_base_url,
++        resolved_api_key,
++        resolved_api_mode,
++        plugin_skip_fallback,
++    ) = _apply_plugin_route_for_auxiliary(
++        task,
++        provider=provider,
++        model=model,
++        base_url=base_url,
++        resolved_provider=resolved_provider,
++        resolved_model=resolved_model,
++        resolved_base_url=resolved_base_url,
++        resolved_api_key=resolved_api_key,
++        resolved_api_mode=resolved_api_mode,
++    )
+     effective_extra_body = _get_task_extra_body(task)
+     effective_extra_body.update(extra_body or {})
+ 
+@@ -5859,6 +5984,11 @@ async def async_call_llm(
+                     f"was found. Set the {_explicit.upper()}_API_KEY environment "
+                     f"variable, or switch to a different provider with `hermes model`."
+                 )
++            if plugin_skip_fallback:
++                raise RuntimeError(
++                    f"No LLM provider configured for plugin-selected route "
++                    f"(task={task} provider={resolved_provider} model={resolved_model})."
++                )
+             if not resolved_base_url:
+                 logger.info("Auxiliary %s: provider %s unavailable, trying auto-detection chain",
+                             task or "call", resolved_provider)
+diff --git a/cli.py b/cli.py
+index 39498e696..7826eada3 100644
+--- a/cli.py
++++ b/cli.py
+@@ -7251,6 +7251,16 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
+             _cprint("    Saved to config.yaml (--global)")
+         else:
+             _cprint("    (session only — add --global to persist)")
++            try:
++                from hermes_cli.plugins import notify_session_model_override
++
++                notify_session_model_override(
++                    model=result.new_model,
++                    provider=result.target_provider,
++                    platform="cli",
++                )
++            except Exception:
++                pass
+ 
+     def _handle_model_picker_selection(self, persist_global: bool = False) -> None:
+         state = self._model_picker_state
+@@ -7564,6 +7574,16 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
+             _cprint("    Saved to config.yaml")
+         else:
+             _cprint("    (session only — add --global to persist)")
++            try:
++                from hermes_cli.plugins import notify_session_model_override
++
++                notify_session_model_override(
++                    model=result.new_model,
++                    provider=result.target_provider,
++                    platform="cli",
++                )
++            except Exception:
++                pass
+ 
+     def _handle_codex_runtime(self, cmd_original: str) -> None:
+         """Handle /codex-runtime — toggle the codex app-server runtime opt-in.
+diff --git a/gateway/run.py b/gateway/run.py
+index 09b9e1c88..3ae1cbcd6 100644
+--- a/gateway/run.py
++++ b/gateway/run.py
+@@ -3418,12 +3418,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+     def _resolve_turn_agent_config(self, user_message: str, model: str, runtime_kwargs: dict) -> dict:
+         """Build the effective model/runtime config for a single turn.
+ 
+-        Always uses the session's primary model/provider.  If `/fast` is
+-        enabled and the model supports Priority Processing / Anthropic fast
+-        mode, attach `request_overrides` so the API call is marked
+-        accordingly.
++        Plugin route_selector callbacks run first and may override the session
++        model/provider before agent creation.  If `/fast` is enabled and the
++        model supports Priority Processing / Anthropic fast mode, attach
++        ``request_overrides`` so the API call is marked accordingly.
+         """
+         from hermes_cli.models import resolve_fast_mode_overrides
++        from hermes_cli.plugins import apply_plugin_route_selector, merge_request_overrides
+ 
+         runtime = {
+             "api_key": runtime_kwargs.get("api_key"),
+@@ -3435,29 +3436,49 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+             "credential_pool": runtime_kwargs.get("credential_pool"),
+             "max_tokens": runtime_kwargs.get("max_tokens"),
+         }
+-        route = {
+-            "model": model,
+-            "runtime": runtime,
+-            "signature": (
++
++        plugin_route = apply_plugin_route_selector(
++            user_message,
++            model=model,
++            runtime=runtime,
++        )
++        if plugin_route:
++            route_model = plugin_route["model"]
++            route_runtime = plugin_route["runtime"]
++            route_signature = plugin_route["signature"]
++            plugin_extra_params = plugin_route.get("extra_params")
++        else:
++            route_model = model
++            route_runtime = runtime
++            route_signature = (
+                 model,
+                 runtime["provider"],
+                 runtime["base_url"],
+                 runtime["api_mode"],
+                 runtime["command"],
+                 tuple(runtime["args"]),
+-            ),
++            )
++            plugin_extra_params = None
++
++        route = {
++            "model": route_model,
++            "runtime": route_runtime,
++            "signature": route_signature,
+         }
+ 
+         service_tier = getattr(self, "_service_tier", None)
+-        if not service_tier:
+-            route["request_overrides"] = {}
+-            return route
++        fast_overrides = None
++        if service_tier:
++            try:
++                fast_overrides = resolve_fast_mode_overrides(route["model"])
++            except Exception:
++                fast_overrides = None
+ 
+-        try:
+-            overrides = resolve_fast_mode_overrides(route["model"])
+-        except Exception:
+-            overrides = None
+-        route["request_overrides"] = overrides or {}
++        route["request_overrides"] = merge_request_overrides(
++            fast_overrides=fast_overrides,
++            plugin_extra_params=plugin_extra_params,
++            empty_value={},
++        )
+         return route
+ 
+     async def _handle_adapter_fatal_error(self, adapter: BasePlatformAdapter) -> None:
+diff --git a/hermes_cli/cli_agent_setup_mixin.py b/hermes_cli/cli_agent_setup_mixin.py
+index a71d88356..63ae9b696 100644
+--- a/hermes_cli/cli_agent_setup_mixin.py
++++ b/hermes_cli/cli_agent_setup_mixin.py
+@@ -174,12 +174,14 @@ class CLIAgentSetupMixin:
+     def _resolve_turn_agent_config(self, user_message: str) -> dict:
+         """Build the effective model/runtime config for a single user turn.
+ 
+-        Always uses the session's primary model/provider.  If the user has
+-        toggled `/fast` on and the current model supports Priority
+-        Processing / Anthropic fast mode, attach `request_overrides` so the
+-        API call is marked accordingly.
++        Plugin route_selector callbacks run first and may override the session
++        model/provider before agent creation.  If the user has toggled `/fast`
++        on and the current model supports Priority Processing / Anthropic
++        fast mode, attach ``request_overrides`` so the API call is marked
++        accordingly.
+         """
+         from hermes_cli.models import resolve_fast_mode_overrides
++        from hermes_cli.plugins import apply_plugin_route_selector, merge_request_overrides
+ 
+         runtime = {
+             "api_key": self.api_key,
+@@ -190,29 +192,49 @@ class CLIAgentSetupMixin:
+             "args": list(self.acp_args or []),
+             "credential_pool": getattr(self, "_credential_pool", None),
+         }
+-        route = {
+-            "model": self.model,
+-            "runtime": runtime,
+-            "signature": (
++
++        plugin_route = apply_plugin_route_selector(
++            user_message,
++            model=self.model,
++            runtime=runtime,
++        )
++        if plugin_route:
++            route_model = plugin_route["model"]
++            route_runtime = plugin_route["runtime"]
++            route_signature = plugin_route["signature"]
++            plugin_extra_params = plugin_route.get("extra_params")
++        else:
++            route_model = self.model
++            route_runtime = runtime
++            route_signature = (
+                 self.model,
+                 runtime["provider"],
+                 runtime["base_url"],
+                 runtime["api_mode"],
+                 runtime["command"],
+                 tuple(runtime["args"]),
+-            ),
++            )
++            plugin_extra_params = None
++
++        route = {
++            "model": route_model,
++            "runtime": route_runtime,
++            "signature": route_signature,
+         }
+ 
+         service_tier = getattr(self, "service_tier", None)
+-        if not service_tier:
+-            route["request_overrides"] = None
+-            return route
++        fast_overrides = None
++        if service_tier:
++            try:
++                fast_overrides = resolve_fast_mode_overrides(route["model"])
++            except Exception:
++                fast_overrides = None
+ 
+-        try:
+-            overrides = resolve_fast_mode_overrides(route["model"])
+-        except Exception:
+-            overrides = None
+-        route["request_overrides"] = overrides
++        route["request_overrides"] = merge_request_overrides(
++            fast_overrides=fast_overrides,
++            plugin_extra_params=plugin_extra_params,
++            empty_value=None,
++        )
+         return route
+ 
+     def _init_agent(self, *, model_override: str = None, runtime_override: dict = None, request_overrides: dict | None = None) -> bool:
+diff --git a/hermes_cli/oneshot.py b/hermes_cli/oneshot.py
+index f66d71c62..083259449 100644
+--- a/hermes_cli/oneshot.py
++++ b/hermes_cli/oneshot.py
+@@ -320,6 +320,21 @@ def _run_agent(
+         explicit_base_url=explicit_base_url_from_alias,
+     )
+ 
++    try:
++        from hermes_cli.plugins import apply_plugin_route_selector
++
++        plugin_route = apply_plugin_route_selector(
++            prompt,
++            model=effective_model,
++            runtime=runtime,
++            platform="cli",
++        )
++        if plugin_route:
++            effective_model = plugin_route["model"]
++            runtime = plugin_route["runtime"]
++    except Exception:
++        pass
++
+     # Pull in explicit toolsets when provided; otherwise use whatever the user
+     # has enabled for "cli". sorted() gives stable ordering for config-derived
+     # sets; explicit values preserve user order.
+diff --git a/hermes_cli/plugins.py b/hermes_cli/plugins.py
+index e4d0afd7c..279e4295a 100644
+--- a/hermes_cli/plugins.py
++++ b/hermes_cli/plugins.py
+@@ -143,6 +143,7 @@ VALID_HOOKS: Set[str] = {
+     "on_session_end",
+     "on_session_finalize",
+     "on_session_reset",
++    "on_model_override",
+     "subagent_start",
+     "subagent_stop",
+     # Gateway pre-dispatch hook. Fired once per incoming MessageEvent
+@@ -1079,6 +1080,42 @@ class PluginContext:
+         self._manager._middleware.setdefault(kind, []).append(callback)
+         logger.debug("Plugin %s registered middleware: %s", self.manifest.name, kind)
+ 
++    def register_route_selector(self, fn: Callable) -> None:
++        """Register the per-call model routing callback.
++
++        Legacy signature::
++
++            fn(user_message: str, primary: dict) -> dict | None
++
++        Modern signature::
++
++            fn(context: RouteContext) -> dict | None
++
++        ``primary`` / ``RouteContext`` include ``call_kind``, ``task_id``,
++        ``platform``, and ``is_delegate`` so one selector can cover main turns,
++        auxiliary ``call_llm()`` tasks, delegate children, and plugin LLM calls.
++
++        Return a dict with at least ``model`` to override the effective route,
++        or ``None`` to fall through to Hermes defaults.  Optional keys:
++        ``provider``, ``base_url``, ``api_key``, ``api_mode``, ``extra_params``,
++        ``skip_fallback`` (default ``True``).
++
++        Only one route selector per process; a second registration is ignored
++        with a warning.
++        """
++        if self._manager._route_selector is not None:
++            logger.warning(
++                "Plugin '%s' tried to register a route selector, but one is "
++                "already registered by '%s'. Only one route selector plugin "
++                "is allowed.",
++                self.manifest.name,
++                self._manager._route_selector_plugin,
++            )
++            return
++        self._manager._route_selector = fn
++        self._manager._route_selector_plugin = self.manifest.name
++        logger.info("Plugin '%s' registered route selector", self.manifest.name)
++
+     # -- skill registration -------------------------------------------------
+ 
+     def register_skill(
+@@ -1138,6 +1175,8 @@ class PluginManager:
+         self._plugins: Dict[str, LoadedPlugin] = {}
+         self._hooks: Dict[str, List[Callable]] = {}
+         self._middleware: Dict[str, List[Callable]] = {}
++        self._route_selector: Optional[Callable] = None
++        self._route_selector_plugin: Optional[str] = None
+         self._plugin_tool_names: Set[str] = set()
+         self._plugin_platform_names: Set[str] = set()
+         self._cli_commands: Dict[str, dict] = {}
+@@ -1191,6 +1230,8 @@ class PluginManager:
+             self._aux_tasks.clear()
+             self._slack_action_handlers.clear()
+             self._context_engine = None
++            self._route_selector = None
++            self._route_selector_plugin = None
+         # Set the flag up front as a re-entrancy guard (a plugin's register()
+         # can transitively trigger discovery again), but reset it if the sweep
+         # raises so a failed scan is NOT cached as "discovered with an empty
+@@ -1786,6 +1827,10 @@ class PluginManager:
+         """
+         return list(self._slack_action_handlers)
+ 
++    def get_route_selector(self) -> Optional[Callable]:
++        """Return the registered route_selector callback, if any."""
++        return self._route_selector
++
+     # -----------------------------------------------------------------------
+     # Introspection
+     # -----------------------------------------------------------------------
+@@ -1867,6 +1912,94 @@ def invoke_hook(hook_name: str, **kwargs: Any) -> List[Any]:
+     return get_plugin_manager().invoke_hook(hook_name, **kwargs)
+ 
+ 
++def notify_session_model_override(
++    *,
++    model: str,
++    provider: str,
++    platform: str = "cli",
++) -> None:
++    """Notify plugins that the user switched models for this session only."""
++    invoke_hook(
++        "on_model_override",
++        model=model,
++        provider=provider,
++        scope="session",
++        platform=platform,
++    )
++
++
++def get_plugin_route_selector() -> Optional[Callable]:
++    """Return the registered route_selector callback, if any."""
++    return get_plugin_manager().get_route_selector()
++
++
++def apply_plugin_route_selector(
++    user_message: str,
++    *,
++    model: str,
++    runtime: dict,
++    platform: str = "cli",
++    session_id: str = "",
++) -> Optional[dict]:
++    """Invoke the registered route_selector plugin callback, if present.
++
++    Returns a partial route dict with ``model``, ``runtime``, ``signature``,
++    and optional ``extra_params``, or ``None`` to fall through to the default
++    route.  Model-Balancer selection failures are re-raised; other exceptions
++    are caught and logged.
++    """
++    from hermes_cli.route_resolution import RouteContext, resolve_effective_route
++
++    resolved = resolve_effective_route(
++        RouteContext(
++            call_kind="main_turn",
++            task_id="default",
++            user_message=user_message,
++            primary={
++                "model": model,
++                "provider": runtime.get("provider"),
++                "base_url": runtime.get("base_url"),
++                "api_mode": runtime.get("api_mode"),
++            },
++            platform=platform,
++            session_id=session_id,
++            runtime=dict(runtime),
++        )
++    )
++    if resolved is None:
++        return None
++    plugin_route: dict = {
++        "model": resolved.model,
++        "runtime": resolved.runtime,
++        "signature": resolved.signature,
++        "skip_fallback": resolved.skip_fallback,
++    }
++    if resolved.extra_params:
++        plugin_route["extra_params"] = resolved.extra_params
++    return plugin_route
++
++
++def merge_request_overrides(
++    *,
++    fast_overrides: Optional[dict] = None,
++    plugin_extra_params: Optional[dict] = None,
++    empty_value: Any = None,
++) -> Any:
++    """Merge fast-mode and plugin extra_params into request_overrides.
++
++    *empty_value* is returned when neither source provides overrides (``None``
++    for CLI, ``{}`` for gateway).
++    """
++    merged: dict = {}
++    if fast_overrides:
++        merged.update(fast_overrides)
++    if plugin_extra_params:
++        merged.update(plugin_extra_params)
++    if not merged:
++        return empty_value
++    return merged
++
++
+ def invoke_middleware(kind: str, **kwargs: Any) -> List[Any]:
+     """Invoke registered middleware callbacks.
+ 
+diff --git a/hermes_cli/route_resolution.py b/hermes_cli/route_resolution.py
+new file mode 100644
+index 000000000..ebeb8d709
+--- /dev/null
++++ b/hermes_cli/route_resolution.py
+@@ -0,0 +1,284 @@
++"""Central model/provider resolution for all Hermes LLM call sites.
++
++Implements the unified plugin route selector contract from
++https://github.com/NousResearch/hermes-agent/issues/41190
++"""
++
++from __future__ import annotations
++
++import inspect
++import logging
++from dataclasses import dataclass, field
++from typing import Any, Callable, Optional
++
++logger = logging.getLogger(__name__)
++
++_BALANCER_SELECTION_FAILURES = frozenset({
++    "NoEligibleModelsAvailable",
++    "NoFreeModelsAvailable",
++    "SelectionError",
++})
++
++
++@dataclass
++class RouteContext:
++    """Input to the plugin route selector for any LLM call site."""
++
++    call_kind: str
++    task_id: str
++    user_message: str = ""
++    primary: dict = field(default_factory=dict)
++    platform: str = "internal"
++    session_id: str = ""
++    profile_id: str = ""
++    is_delegate: bool = False
++    extra: dict = field(default_factory=dict)
++    runtime: Optional[dict] = None
++
++
++@dataclass
++class RouteResult:
++    """Plugin route selector return value."""
++
++    model: str
++    provider: Optional[str] = None
++    base_url: Optional[str] = None
++    api_key: Optional[str] = None
++    api_mode: Optional[str] = None
++    extra_params: Optional[dict] = None
++    skip_fallback: bool = True
++
++
++@dataclass
++class ResolvedRoute:
++    """Effective route after plugin selection and credential merge."""
++
++    model: str
++    runtime: dict
++    signature: tuple
++    extra_params: Optional[dict] = None
++    skip_fallback: bool = True
++
++
++def _is_balancer_selection_failure(exc: BaseException) -> bool:
++    mod = getattr(type(exc), "__module__", "")
++    return (
++        type(exc).__name__ in _BALANCER_SELECTION_FAILURES
++        and mod.startswith("balancer.")
++    )
++
++
++def build_route_signature(model: str, runtime: dict) -> tuple:
++    """Build the route signature tuple used to detect agent rebuilds."""
++    return (
++        model,
++        runtime.get("provider"),
++        runtime.get("base_url"),
++        runtime.get("api_mode"),
++        runtime.get("command"),
++        tuple(runtime.get("args") or []),
++    )
++
++
++def _normalize_provider_for_compare(provider: Optional[str]) -> str:
++    normalized = (provider or "").strip().lower()
++    if not normalized:
++        return ""
++    try:
++        from hermes_cli.auth import resolve_provider
++
++        return resolve_provider(normalized)
++    except Exception:
++        return normalized
++
++
++def providers_equivalent(
++    left: Optional[str],
++    right: Optional[str],
++) -> bool:
++    left_norm = _normalize_provider_for_compare(left)
++    right_norm = _normalize_provider_for_compare(right)
++    if left_norm and right_norm:
++        return left_norm == right_norm
++    return (left or "").strip().lower() == (right or "").strip().lower()
++
++
++def merge_resolved_provider_runtime(runtime: dict, resolved: dict) -> None:
++    """Apply resolve_runtime_provider() output into a runtime dict."""
++    for key in ("provider", "api_key", "base_url", "api_mode"):
++        if resolved.get(key) is not None:
++            runtime[key] = resolved[key]
++    if resolved.get("command"):
++        runtime["command"] = resolved["command"]
++        runtime["args"] = list(resolved.get("args") or [])
++    if resolved.get("credential_pool") is not None:
++        runtime["credential_pool"] = resolved["credential_pool"]
++
++
++def _get_active_profile_id() -> str:
++    try:
++        from hermes_cli.profiles import get_active_profile_name
++
++        return get_active_profile_name() or "default"
++    except Exception:
++        return "default"
++
++
++def enrich_primary(context: RouteContext) -> dict:
++    """Build the primary dict passed to legacy two-argument selectors."""
++    primary = dict(context.primary or {})
++    primary.setdefault("model", primary.get("model") or "")
++    primary["call_kind"] = context.call_kind
++    primary["task_id"] = context.task_id
++    primary["platform"] = context.platform
++    primary["is_delegate"] = context.is_delegate
++    if context.session_id:
++        primary["session_id"] = context.session_id
++    if context.profile_id:
++        primary["profile_id"] = context.profile_id
++    return primary
++
++
++def _selector_accepts_legacy_args(selector: Callable) -> bool:
++    try:
++        sig = inspect.signature(selector)
++    except (TypeError, ValueError):
++        return True
++    positional = [
++        p
++        for p in sig.parameters.values()
++        if p.kind
++        in (
++            inspect.Parameter.POSITIONAL_ONLY,
++            inspect.Parameter.POSITIONAL_OR_KEYWORD,
++        )
++    ]
++    return len(positional) >= 2
++
++
++def _parse_selector_result(result: Any) -> Optional[RouteResult]:
++    if not isinstance(result, dict) or not result.get("model"):
++        return None
++    return RouteResult(
++        model=str(result["model"]),
++        provider=result.get("provider"),
++        base_url=result.get("base_url"),
++        api_key=result.get("api_key"),
++        api_mode=result.get("api_mode"),
++        extra_params=result.get("extra_params"),
++        skip_fallback=bool(result.get("skip_fallback", True)),
++    )
++
++
++def invoke_route_selector(
++    selector: Callable,
++    context: RouteContext,
++) -> Optional[RouteResult]:
++    """Invoke a registered route selector with legacy or RouteContext API."""
++    primary = enrich_primary(context)
++    try:
++        if _selector_accepts_legacy_args(selector):
++            raw = selector(context.user_message, primary)
++        else:
++            raw = selector(context)
++    except Exception as exc:
++        if _is_balancer_selection_failure(exc):
++            logger.error("Model-Balancer selection failed: %s", exc)
++            raise
++        logger.debug("route_selector callback failed", exc_info=True)
++        return None
++    return _parse_selector_result(raw)
++
++
++def _merge_plugin_route(
++    *,
++    base_runtime: dict,
++    route: RouteResult,
++) -> ResolvedRoute:
++    new_runtime = dict(base_runtime)
++    session_provider = base_runtime.get("provider")
++    plugin_provider = route.provider
++    if plugin_provider:
++        new_runtime["provider"] = plugin_provider
++    if route.base_url:
++        new_runtime["base_url"] = route.base_url
++    if route.api_key:
++        new_runtime["api_key"] = route.api_key
++    if route.api_mode:
++        new_runtime["api_mode"] = route.api_mode
++
++    new_model = route.model
++    target_provider = plugin_provider or session_provider
++    provider_changed = plugin_provider and not providers_equivalent(
++        plugin_provider, session_provider
++    )
++    base_url_changed = bool(route.base_url) and route.base_url != base_runtime.get(
++        "base_url"
++    )
++    if provider_changed or base_url_changed:
++        try:
++            from hermes_cli.runtime_provider import resolve_runtime_provider
++
++            resolved = resolve_runtime_provider(
++                requested=target_provider,
++                target_model=new_model,
++                explicit_base_url=route.base_url or base_runtime.get("base_url"),
++            )
++            merge_resolved_provider_runtime(new_runtime, resolved)
++        except Exception as exc:
++            if exc.__class__.__name__ == "AuthError":
++                logger.warning(
++                    "route_selector credential resolution failed for %s: %s",
++                    target_provider,
++                    exc,
++                )
++            else:
++                logger.debug(
++                    "route_selector credential resolution failed",
++                    exc_info=True,
++                )
++
++    return ResolvedRoute(
++        model=new_model,
++        runtime=new_runtime,
++        signature=build_route_signature(new_model, new_runtime),
++        extra_params=route.extra_params,
++        skip_fallback=route.skip_fallback,
++    )
++
++
++def resolve_effective_route(context: RouteContext) -> Optional[ResolvedRoute]:
++    """Central model/provider resolution for all Hermes LLM call sites.
++
++    Order:
++      1. Plugin route selector (if registered and returns a route)
++      2. Return None so callers apply Hermes defaults (config, auto, etc.)
++
++    Fallback chains are never applied here — they remain error-time only
++    unless the caller explicitly opts in after a failed API call.
++    """
++    from hermes_cli.plugins import get_plugin_route_selector
++
++    selector = get_plugin_route_selector()
++    if selector is None:
++        return None
++
++    if not context.profile_id:
++        context.profile_id = _get_active_profile_id()
++
++    route = invoke_route_selector(selector, context)
++    if route is None:
++        return None
++
++    base_runtime = dict(context.runtime or {})
++    if not base_runtime:
++        base_runtime = {
++            "provider": context.primary.get("provider"),
++            "api_key": context.primary.get("api_key"),
++            "base_url": context.primary.get("base_url"),
++            "api_mode": context.primary.get("api_mode"),
++            "command": context.primary.get("command"),
++            "args": list(context.primary.get("args") or []),
++            "credential_pool": context.primary.get("credential_pool"),
++        }
++    return _merge_plugin_route(base_runtime=base_runtime, route=route)
+diff --git a/tools/delegate_tool.py b/tools/delegate_tool.py
+index 1be02f240..d52e92eff 100644
+--- a/tools/delegate_tool.py
++++ b/tools/delegate_tool.py
+@@ -2694,6 +2694,56 @@ def _resolve_child_credential_pool(
+     return None
+ 
+ 
++def _try_plugin_route_for_delegation(cfg: dict, parent_agent) -> Optional[dict]:
++    """Apply unified route selector for delegate child creation."""
++    try:
++        from hermes_cli.route_resolution import RouteContext, resolve_effective_route
++    except ImportError:
++        return None
++
++    configured_model = str(cfg.get("model") or "").strip() or None
++    configured_provider = str(cfg.get("provider") or "").strip() or None
++    configured_base_url = str(cfg.get("base_url") or "").strip() or None
++    configured_api_mode = str(cfg.get("api_mode") or "").strip().lower() or None
++    parent_model = getattr(parent_agent, "model", None) or ""
++    parent_provider = getattr(parent_agent, "provider", None)
++    parent_base_url = getattr(parent_agent, "base_url", None)
++    parent_api_mode = getattr(parent_agent, "api_mode", None)
++
++    resolved = resolve_effective_route(
++        RouteContext(
++            call_kind="delegate",
++            task_id="delegate",
++            is_delegate=True,
++            platform=getattr(parent_agent, "platform", "internal") or "internal",
++            session_id=str(getattr(parent_agent, "session_id", "") or ""),
++            primary={
++                "model": configured_model or parent_model,
++                "provider": configured_provider or parent_provider,
++                "base_url": configured_base_url or parent_base_url,
++                "api_mode": configured_api_mode or parent_api_mode,
++            },
++            runtime={
++                "provider": configured_provider or parent_provider,
++                "api_key": getattr(parent_agent, "api_key", None),
++                "base_url": configured_base_url or parent_base_url,
++                "api_mode": parent_api_mode,
++            },
++        )
++    )
++    if resolved is None:
++        return None
++
++    rt = resolved.runtime
++    return {
++        "model": resolved.model,
++        "provider": rt.get("provider"),
++        "base_url": rt.get("base_url"),
++        "api_key": rt.get("api_key"),
++        "api_mode": rt.get("api_mode"),
++    }
++
++
+ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
+     """Resolve credentials for subagent delegation.
+ 
+@@ -2715,6 +2765,10 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
+ 
+     Raises ValueError with a user-friendly message on credential failure.
+     """
++    plugin_creds = _try_plugin_route_for_delegation(cfg, parent_agent)
++    if plugin_creds is not None:
++        return plugin_creds
++
+     configured_model = str(cfg.get("model") or "").strip() or None
+     configured_provider = str(cfg.get("provider") or "").strip() or None
+     configured_base_url = str(cfg.get("base_url") or "").strip() or None
+diff --git a/tui_gateway/server.py b/tui_gateway/server.py
+index ad3ea68cd..37a1b0830 100644
+--- a/tui_gateway/server.py
++++ b/tui_gateway/server.py
+@@ -3819,6 +3819,21 @@ def _make_agent(
+             requested=requested_provider,
+             target_model=model or None,
+         )
++    try:
++        from hermes_cli.plugins import apply_plugin_route_selector
++
++        plugin_route = apply_plugin_route_selector(
++            "",
++            model=model,
++            runtime=runtime,
++            platform="tui",
++            session_id=session_id or sid,
++        )
++        if plugin_route:
++            model = plugin_route["model"]
++            runtime = plugin_route["runtime"]
++    except Exception:
++        pass
+     _pr = _load_provider_routing()
+     return AIAgent(
+         model=model,

@@ -1,0 +1,9 @@
+name: unified-routing
+version: 2026.06.23
+description: "Unified plugin route selector hooks for all Hermes LLM call sites (main, auxiliary, delegate, oneshot, TUI, API)."
+author: Hermes Unified Routing contributors
+kind: backend
+manifest_version: 1
+pip_dependencies: []
+requires_env: []
+hooks: []
